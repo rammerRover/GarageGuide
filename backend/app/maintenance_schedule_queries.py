@@ -10,7 +10,7 @@ from app.maintenance_schedule_schemas import (
     MaintenanceSchedule, MaintenanceScheduleCreate, MaintenanceScheduleListResponse,
     MaintenanceSchedulePatch,
 )
-from app.maintenance_status import MaintenanceStatusResponse, calculate_maintenance_status
+from app.maintenance_status import LinkedServiceBaseline, MaintenanceStatusResponse, calculate_maintenance_status
 from app.service_schemas import get_current_date
 from app.session_queries import AuthenticatedSession
 from app.vehicle_queries import PUBLIC_FIELDS as VEHICLE_FIELDS
@@ -44,7 +44,7 @@ class DuplicateScheduleNameError(RuntimeError):
         self.response = DuplicateScheduleNameResponse(matches=matches)
 
 
-def _require_owned_vehicle(connection, vehicle_id, owner_id, *, lock=False):
+def require_owned_vehicle(connection, vehicle_id, owner_id, *, lock=False):
     row = connection.execute(
         "SELECT id FROM public.vehicles WHERE id = %s AND user_id = %s"
         + (" FOR UPDATE" if lock else ""),
@@ -91,7 +91,7 @@ def list_maintenance_schedules(
     owner_id = actor.user.id
     try:
         with database.connect_database(settings, read_only=True) as connection:
-            _require_owned_vehicle(connection, vehicle_id, owner_id)
+            require_owned_vehicle(connection, vehicle_id, owner_id)
             result = MaintenanceScheduleListResponse(
                 vehicle_id=vehicle_id, schedules=_owned_schedules(connection, vehicle_id, owner_id),
             )
@@ -112,8 +112,11 @@ def get_maintenance_status(
     try:
         with database.connect_database(settings, read_only=True) as connection:
             rows = connection.execute(
-                f"SELECT {_VEHICLE_COLUMNS}, {_SCOPED_COLUMNS} FROM public.vehicles AS v "
+                f"SELECT {_VEHICLE_COLUMNS}, {_SCOPED_COLUMNS}, "
+                "c.id, s.id, s.service_date, s.mileage, s.operating_hours FROM public.vehicles AS v "
                 "LEFT JOIN public.maintenance_schedules AS m ON m.vehicle_id = v.id "
+                "LEFT JOIN public.maintenance_completions AS c ON c.schedule_id = m.id AND c.vehicle_id = v.id "
+                "LEFT JOIN public.service_records AS s ON s.id = c.service_record_id AND s.vehicle_id = v.id "
                 "WHERE v.id = %s AND v.user_id = %s ORDER BY m.id",
                 (vehicle_id, actor.user.id),
             ).fetchall()
@@ -121,9 +124,24 @@ def get_maintenance_status(
                 raise VehicleNotFoundError()
             vehicle_width = len(VEHICLE_FIELDS)
             vehicle = Vehicle.model_validate(dict(zip(VEHICLE_FIELDS, rows[0][:vehicle_width], strict=True)))
-            schedules = [_public_schedule(row[vehicle_width:]) for row in rows if row[vehicle_width] is not None]
+            schedule_end = vehicle_width + len(PUBLIC_FIELDS)
+            schedules = {}
+            links_by_schedule = {}
+            for row in rows:
+                schedule_id = row[vehicle_width]
+                if schedule_id is None:
+                    continue
+                if schedule_id not in schedules:
+                    schedules[schedule_id] = _public_schedule(row[vehicle_width:schedule_end])
+                link_id, service_id, service_date, mileage, hours = row[schedule_end:]
+                if link_id is not None:
+                    links_by_schedule.setdefault(schedule_id, []).append(LinkedServiceBaseline(
+                        id=link_id, service_record_id=service_id, service_date=service_date,
+                        mileage=mileage, operating_hours=hours,
+                    ))
             result = calculate_maintenance_status(
-                vehicle, schedules, as_of_date=get_current_date(), now=_current_instant(),
+                vehicle, schedules.values(), as_of_date=get_current_date(), now=_current_instant(),
+                linked_services_by_schedule=links_by_schedule,
             )
             _prepare(result, prepare_response)
     except _DATABASE_FAILURES:
@@ -139,7 +157,7 @@ def create_maintenance_schedule(
     owner_id = actor.user.id
     try:
         with database.connect_database(settings, read_only=False) as connection:
-            _require_owned_vehicle(connection, vehicle_id, owner_id, lock=True)
+            require_owned_vehicle(connection, vehicle_id, owner_id, lock=True)
             # A separate statement gets a fresh snapshot after the lock wait.
             schedules = _owned_schedules(connection, vehicle_id, owner_id)
             _require_duplicate_review(schedule.name, schedules, schedule.reviewed_duplicate_ids)
@@ -169,7 +187,7 @@ def update_maintenance_schedule(
     owner_id = actor.user.id
     try:
         with database.connect_database(settings, read_only=False) as connection:
-            _require_owned_vehicle(connection, vehicle_id, owner_id, lock=True)
+            require_owned_vehicle(connection, vehicle_id, owner_id, lock=True)
             schedules = _owned_schedules(connection, vehicle_id, owner_id)
             current = next((schedule for schedule in schedules if schedule.id == schedule_id), None)
             if current is None:

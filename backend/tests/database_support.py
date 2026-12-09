@@ -566,6 +566,39 @@ class NativeTestDatabase:
         self._completion_reservations.add((schedule_id, service_id, vehicle_id, user_id))
         self.cleanup_verified = False
 
+    def remember_completion_batch(self, result, request, vehicle_id, user_id):
+        """Capture IDs from this fixture's own response preparation before commit."""
+        scope = (vehicle_id, user_id)
+        service = result.service
+        if self._vehicles.get(vehicle_id) != user_id or service.vehicle_id != vehicle_id:
+            raise TestDatabaseSafetyError("Completion batch requires an exact tracked vehicle and owner")
+        if request.service is None:
+            if service.id != request.service_record_id:
+                raise TestDatabaseSafetyError("Completion batch returned a different service")
+            self._require_service_fixture(service.id, vehicle_id, user_id)
+        else:
+            reservation = (*scope, *(getattr(request.service, field) for field in SERVICE_FIELDS))
+            stored = (*scope, *(getattr(service, field) for field in SERVICE_FIELDS))
+            if reservation not in self._service_reservations or stored != reservation:
+                raise TestDatabaseSafetyError("New completion service must be reserved before writing")
+            if self._services.get(service.id, scope) != scope:
+                raise TestDatabaseSafetyError("New completion service ID belongs to another fixture")
+            self._services[service.id] = scope
+
+        if [link.schedule_id for link in result.completions] != sorted(request.schedule_ids):
+            raise TestDatabaseSafetyError("Completion batch differs from the fixture's requested schedules")
+        for link in result.completions:
+            identity = (link.schedule_id, service.id, vehicle_id, user_id)
+            if (link.service_record_id != service.id or self._schedules.get(link.schedule_id) != scope
+                    or self._completions.get(link.id, identity) != identity):
+                raise TestDatabaseSafetyError("Completion must belong to exact tracked fixture parents")
+            self._completions[link.id] = identity
+        self.cleanup_verified = False
+
+    def is_tracked_completion(self, completion_id, vehicle_id, user_id):
+        identity = self._completions.get(completion_id)
+        return identity is not None and identity[2:] == (vehicle_id, user_id)
+
     def _recover_linked_fixtures(self, connection):
         for service_id, vehicle_id, user_id, name in self._part_reservations:
             rows = connection.execute(
@@ -637,7 +670,7 @@ class NativeTestDatabase:
             )
 
     def _remaining_linked_fixtures(self, connection):
-        if not (self._part_reservations or self._schedule_reservations or self._completion_reservations):
+        if not (self._part_reservations or self._schedule_reservations or self._completion_reservations or self._completions):
             return False
         parts = connection.execute(
             "SELECT id FROM public.service_parts WHERE id = ANY(%s) "

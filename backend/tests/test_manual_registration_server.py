@@ -2,8 +2,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from app import database, maintenance_schedule_queries, security, service_queries, session_queries, user_queries, vehicle_queries
+from app import (
+    database, maintenance_completion_queries, maintenance_schedule_queries, security,
+    service_queries, session_queries, user_queries, vehicle_queries,
+)
 from app.config import AuthSettings, Settings, get_settings, TEST_DATABASE
+from app.maintenance_completion_schemas import MaintenanceCompletionCreate
 from app.maintenance_schedule_schemas import MaintenanceScheduleCreate, MaintenanceSchedulePatch
 from app.schemas import LoginRequest
 from app.service_schemas import ServiceCreate, ServicePatch, ServiceRemovalRequest
@@ -116,6 +120,54 @@ def test_manual_schedule_update_requires_exact_fixture_id_and_parent(guarded_set
         maintenance_schedule_queries.update_maintenance_schedule(settings, **options)
         update.assert_called_once_with(settings, **options, prepare_response=None)
     native.cleanup.assert_called_once()
+
+
+def test_manual_completion_captures_exact_links_before_preparation(guarded_setup, monkeypatch):
+    settings, native, _, _ = guarded_setup
+    actor = Mock(user=Mock(id=7, email="reserved-0@example.com"))
+    service = ServiceCreate(service_date="2020-01-01", service_type="maintenance", description="Guarded synthetic service")
+    request = MaintenanceCompletionCreate(schedule_ids=[13, 14], service=service)
+    result = Mock()
+
+    def create(settings, *, actor, vehicle_id, request, prepare_response):
+        native.reserve_service.assert_called_once_with(8, 7, service)
+        prepare_response(result)
+
+    def fail_after_capture(value):
+        assert value is result
+        native.remember_completion_batch.assert_called_once_with(result, request, 8, 7)
+        raise RuntimeError("Synthetic completion preparation failure")
+
+    monkeypatch.setattr(maintenance_completion_queries, "create_maintenance_completions", create)
+    options = {"actor": actor, "vehicle_id": 8, "request": request, "prepare_response": fail_after_capture}
+    with manual.prepared_test_backend():
+        native.require_reserved_vehicle.return_value = True
+        native.is_tracked_schedule.side_effect = [True, False]
+        with pytest.raises(maintenance_completion_queries.CompletionNotFoundError):
+            maintenance_completion_queries.create_maintenance_completions(settings, **options)
+        native.reserve_service.assert_not_called()
+        native.is_tracked_schedule.side_effect = [True, True]
+        with pytest.raises(RuntimeError, match="Synthetic completion preparation failure"):
+            maintenance_completion_queries.create_maintenance_completions(settings, **options)
+    native.cleanup.assert_called_once()
+
+
+def test_manual_unlink_requires_exact_tracked_link_vehicle_and_owner(guarded_setup, monkeypatch):
+    settings, native, _, _ = guarded_setup
+    actor = Mock(user=Mock(id=7, email="reserved-0@example.com"))
+    unlink = Mock()
+    monkeypatch.setattr(maintenance_completion_queries, "remove_maintenance_completion", unlink)
+    options = {"actor": actor, "vehicle_id": 8, "completion_id": 101, "confirmation": ServiceRemovalRequest(confirm_removal=True)}
+    with manual.prepared_test_backend():
+        native.require_reserved_vehicle.return_value = True
+        native.is_tracked_completion.return_value = False
+        with pytest.raises(maintenance_completion_queries.CompletionNotFoundError):
+            maintenance_completion_queries.remove_maintenance_completion(settings, **options)
+        unlink.assert_not_called()
+        native.is_tracked_completion.assert_called_once_with(101, 8, 7)
+        native.is_tracked_completion.return_value = True
+        maintenance_completion_queries.remove_maintenance_completion(settings, **options)
+        unlink.assert_called_once_with(settings, **options, prepare_response=None)
 
 
 def test_manual_backend_cleanup_runs_when_setup_fails(guarded_setup):

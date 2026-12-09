@@ -5,7 +5,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.maintenance_schedule_schemas import MaintenanceSchedule
-from app.maintenance_status import DayLimitStatus, ReadingLimitStatus, calculate_maintenance_status
+from app.maintenance_status import (
+    DayLimitStatus, LinkedServiceBaseline, ReadingLimitStatus,
+    calculate_maintenance_status, derive_effective_baselines,
+)
 from app.vehicle_schemas import Vehicle
 
 
@@ -32,6 +35,133 @@ def saved_schedule(**changes):
         "source_notes": None, "created_at": NOW,
         **changes,
     })
+
+
+def linked_service(service_record_id, service_date, *, mileage=None, hours=None):
+    return LinkedServiceBaseline(
+        id=service_record_id + 100, service_record_id=service_record_id, service_date=service_date,
+        mileage=Decimal(mileage) if mileage is not None else None,
+        operating_hours=Decimal(hours) if hours is not None else None,
+    )
+
+
+@pytest.mark.parametrize(("offset", "source_id", "mileage", "hours"), [
+    (-1, 11, "50.0", "2.0"),
+    (0, 12, "80.0", "4.0"),
+    (1, 12, "80.0", "4.0"),
+])
+def test_a_service_becomes_eligible_on_its_date_for_all_three_limits(offset, source_id, mileage, hours):
+    prior = TODAY - timedelta(days=2)
+    task = saved_schedule(
+        interval_days=10, baseline_date=prior,
+        interval_miles=Decimal("10.0"), baseline_mileage=Decimal("40.0"),
+        interval_hours=Decimal("1.0"), baseline_hours=Decimal("1.0"),
+    )
+    services = (linked_service(12, TODAY, mileage="80", hours="4"), linked_service(11, prior, mileage="50", hours="2"))
+
+    result = derive_effective_baselines(task, iter(services), as_of_date=TODAY + timedelta(days=offset))
+
+    expected_date = prior if source_id == 11 else TODAY
+    assert {key: baseline.model_dump(mode="json") for key, baseline in result.items()} == {
+        "days": {"value": expected_date.isoformat(), "service_record_id": source_id, "service_date": expected_date.isoformat()},
+        "mileage": {"value": mileage, "service_record_id": source_id, "service_date": expected_date.isoformat()},
+        "hours": {"value": hours, "service_record_id": source_id, "service_date": expected_date.isoformat()},
+    }
+
+
+def test_each_limit_picks_the_newest_qualifying_service_by_date_then_id():
+    yesterday = TODAY - timedelta(days=1)
+    prior = yesterday - timedelta(days=1)
+    task = saved_schedule(
+        interval_days=10, baseline_date=prior,
+        interval_miles=Decimal("1.0"), baseline_mileage=Decimal("100.0"),
+        interval_hours=Decimal("1.0"), baseline_hours=Decimal("2.0"),
+    )
+    services = [
+        linked_service(7, yesterday, mileage="125.0", hours="2.1"),
+        linked_service(99, prior, mileage="200.0", hours="6.0"),
+        linked_service(3, TODAY, hours="1.9"),
+        linked_service(8, yesterday, mileage="120.1"),
+    ]
+
+    result = derive_effective_baselines(task, services, as_of_date=TODAY)
+
+    assert (result["days"].value, result["days"].service_record_id) == (TODAY, 3)
+    assert (result["mileage"].value, result["mileage"].service_record_id) == (Decimal("120.1"), 8)
+    assert (result["hours"].value, result["hours"].service_record_id) == (Decimal("2.1"), 7)
+
+
+def test_backdated_or_below_floor_values_leave_the_manual_baselines_in_place():
+    task = saved_schedule(
+        interval_days=1, baseline_date=TODAY,
+        interval_miles=Decimal("1.0"), baseline_mileage=Decimal("10.0"),
+        interval_hours=Decimal("1.0"), baseline_hours=Decimal("4.0"),
+    )
+    linked = linked_service(1, TODAY - timedelta(days=1), mileage="9.9", hours="3.9")
+
+    result = derive_effective_baselines(task, [linked], as_of_date=TODAY)
+
+    assert {key: baseline.model_dump(mode="json") for key, baseline in result.items()} == {
+        "days": {"value": TODAY.isoformat(), "service_record_id": None, "service_date": None},
+        "mileage": {"value": "10.0", "service_record_id": None, "service_date": None},
+        "hours": {"value": "4.0", "service_record_id": None, "service_date": None},
+    }
+
+
+def test_zero_qualifies_at_the_manual_floor_even_when_the_newer_service_has_no_readings():
+    task = saved_schedule(
+        interval_miles=Decimal("1.0"), baseline_mileage=Decimal("0.0"),
+        interval_hours=Decimal("1.0"), baseline_hours=Decimal("0.0"),
+    )
+    prior = TODAY - timedelta(days=1)
+    services = [linked_service(2, TODAY), linked_service(1, prior, mileage="0", hours="0")]
+
+    result = derive_effective_baselines(task, services, as_of_date=TODAY)
+
+    expected = {"value": "0.0", "service_record_id": 1, "service_date": prior.isoformat()}
+    assert {key: baseline.model_dump(mode="json") for key, baseline in result.items()} == {
+        "mileage": expected,
+        "hours": expected,
+    }
+
+
+def test_invalid_manual_baselines_are_unavailable_and_disabled_limits_are_absent():
+    task = saved_schedule(
+        interval_days=1, baseline_date=TODAY + timedelta(days=1), interval_miles=Decimal("1.0"),
+    )
+    linked = linked_service(1, TODAY, mileage="10", hours="5")
+
+    result = derive_effective_baselines(task, [linked], as_of_date=TODAY)
+
+    unavailable = {"value": None, "service_record_id": None, "service_date": None}
+    assert {key: baseline.model_dump(mode="json") for key, baseline in result.items()} == {
+        "days": unavailable,
+        "mileage": unavailable,
+    }
+
+
+def test_status_uses_only_its_own_links_and_falls_back_after_unlinking():
+    task = saved_schedule(interval_miles=Decimal("10.1"), baseline_mileage=Decimal("100.0"))
+    other = task.model_copy(update={"id": task.id + 1})
+    vehicle = saved_vehicle(mileage=Decimal("120.0"), readings_updated_at=None)
+    old = linked_service(1, TODAY - timedelta(days=1), mileage="109.9")
+    latest = linked_service(2, TODAY, mileage="120")
+
+    def snapshot(links):
+        return calculate_maintenance_status(
+            vehicle, [task, other], as_of_date=TODAY, now=NOW,
+            linked_services_by_schedule={task.id: links},
+        )
+
+    for links, status, target in [([old, latest], "upcoming", "130.1"), ([old], "due", "120.0"), ([], "overdue", "110.1")]:
+        result = snapshot(links)
+        entry, unaffected = result.schedules
+
+        assert (entry.status, entry.limits[0].model_dump(mode="json")["due_value"]) == (status, target)
+        assert unaffected.status == "overdue"
+        assert entry.schedule.baseline_mileage == Decimal("100.0")
+        assert result.vehicle == vehicle
+        assert result.readings_timestamp_warning == "missing"
 
 
 @pytest.mark.parametrize(("today", "remaining", "status"), [

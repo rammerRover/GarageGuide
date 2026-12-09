@@ -80,6 +80,27 @@ def list_services(
     return result
 
 
+def insert_owned_service(
+    connection, actor: AuthenticatedSession, vehicle_id: int, service: ServiceCreate,
+) -> ServiceRecord:
+    """Insert in the caller's transaction so a service and its links can commit together."""
+    row = connection.execute(
+        "INSERT INTO public.service_records "
+        "(vehicle_id, service_date, service_type, description, mileage, operating_hours, cost, notes) "
+        "SELECT v.id, %s, %s, %s, %s, %s, %s, %s "
+        "FROM public.vehicles AS v WHERE v.id = %s AND v.user_id = %s "
+        f"RETURNING {_PUBLIC_COLUMNS}",
+        (service.service_date, service.service_type, service.description, service.mileage,
+         service.operating_hours, service.cost, service.notes, vehicle_id, actor.user.id),
+    ).fetchone()
+    if row is None:
+        raise VehicleNotFoundError()
+    result = _public_service(row)
+    if result.vehicle_id != vehicle_id:
+        raise RuntimeError("Service result did not match the owned vehicle")
+    return result
+
+
 def create_service(
     settings: Settings, *, actor: AuthenticatedSession, vehicle_id: int, service: ServiceCreate,
     prepare_response: Callable[[ServiceRecord], None] | None = None,
@@ -87,20 +108,7 @@ def create_service(
     try:
         with database.connect_database(settings, read_only=False) as connection:
             _require_owned_vehicle(connection, vehicle_id, actor)
-            row = connection.execute(
-                "INSERT INTO public.service_records "
-                "(vehicle_id, service_date, service_type, description, mileage, operating_hours, cost, notes) "
-                "SELECT v.id, %s, %s, %s, %s, %s, %s, %s "
-                "FROM public.vehicles AS v WHERE v.id = %s AND v.user_id = %s "
-                f"RETURNING {_PUBLIC_COLUMNS}",
-                (service.service_date, service.service_type, service.description, service.mileage,
-                 service.operating_hours, service.cost, service.notes, vehicle_id, actor.user.id),
-            ).fetchone()
-            if row is None:
-                raise VehicleNotFoundError()
-            result = _public_service(row)
-            if result.vehicle_id != vehicle_id:
-                raise RuntimeError("Service result did not match the owned vehicle")
+            result = insert_owned_service(connection, actor, vehicle_id, service)
             result.model_dump(mode="json")
             if prepare_response is not None:
                 prepare_response(result)
@@ -124,6 +132,10 @@ def _owned_service_row(connection, actor, vehicle_id, service_id, *, lock=False)
     if row[:2] != (service_id, vehicle_id):
         raise RuntimeError("Service result did not match the owned record")
     return row
+
+
+def lock_owned_service(connection, actor, vehicle_id: int, service_id: int) -> ServiceRecord:
+    return _public_service(_owned_service_row(connection, actor, vehicle_id, service_id, lock=True))
 
 
 def _linked_records(connection, actor, vehicle_id, service_id):

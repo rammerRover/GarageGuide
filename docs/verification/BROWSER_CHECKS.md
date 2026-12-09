@@ -1,5 +1,83 @@
 # Manual browser verification
 
+## Feature 9 Step 4 maintenance completion walkthrough
+
+The user reported that the walkthrough passed in both Vite development and
+production preview on December 2, 2026, using Chrome 157.0.8103.79. The
+blocked-request checks were DevTools simulations.
+
+The user supplied this exact guarded backend output:
+
+> Verified cleanup: all reserved synthetic accounts, sessions, vehicles,services, part snapshots, maintenance completions, and schedules are absent.
+
+To repeat the walkthrough, use both Vite development and production preview
+with fresh synthetic vehicles for each mode. Start the
+guarded backend from the repository root with port 8000 free and the existing
+`backend/.env.test` configured for `garageguide_app_test`.
+
+~~~powershell
+$env:RUN_DB_TESTS = '1'
+backend/.venv/Scripts/python.exe backend/tests/manual_registration_server.py
+~~~
+
+Use only the printed reserved email addresses. Register a temporary password
+of your choosing for each account. Use a second browser profile or private
+window for the second account. Start development with
+`npm --prefix frontend run dev` at `http://127.0.0.1:5173`. For preview,
+run `npm --prefix frontend run build` and
+`npm --prefix frontend run preview` at `http://127.0.0.1:4173`.
+
+1. Under the first account, create a vehicle with 150 mi and 5 operating
+   hours. Add two schedules with different names and a 7-day interval
+   starting seven days ago, plus a 30-mile interval starting at 100 mi.
+   Enable a 2-hour interval starting at 4 hours on one schedule. Use
+   **Complete maintenance** before adding any service and check the
+   saved-service empty state. Cancel and confirm no write.
+2. In Service history, record yesterday's service with 120 mi, blank hours,
+   and a cost of 12.50. In Maintenance schedules, select both tasks and link
+   that saved record. In the Network panel, expect one completion POST
+   with both schedule IDs and one subsequent status GET. On both tasks,
+   verify that the calendar and mileage targets use the linked service
+   and that the mileage target is 150.0 mi. Verify the enabled hours
+   limit still shows 4.0 hours and **Schedule baseline**. Follow a source
+   link and confirm Service history shows one entry with the original
+   12.50 cost. Try to link the same service to the same pair and verify
+   the duplicate message with no extra links.
+3. Add a separate mileage task with manual baseline 0.0. Open
+   **Complete maintenance**, select it and **Record a new service**,
+   then enter a different description, a past date, 0 mileage, blank
+   hours, and zero cost. Confirm that the new service shows zero mileage,
+   unrecorded hours, and a zero cost. The task shows the new service as
+   the zero baseline source. The vehicle's current readings stay 150 mi
+   and 5 hours.
+4. On one of the original tasks, choose **Unlink**, then **Cancel unlink**.
+   Verify no DELETE. Repeat and choose **Confirm unlink**. Expect one
+   DELETE and one status GET. That task returns to its manual baselines,
+   the other task stays linked, and the service and original cost remain.
+5. To simulate a failed refresh, open the completion form and prepare a
+   valid new link. In DevTools request blocking, block only the
+   `*/maintenance-schedules/status` URL before saving. Verify the POST
+   succeeds, the confirmation remains visible, and status is withheld.
+   Unblock the URL and choose **Retry status refresh**. Verify the
+   network shows only a GET for the retry and the confirmation remains.
+6. To simulate an uncertain write, prepare a different new-service
+   completion. Block the exact completion POST URL in DevTools
+   while leaving `/maintenance-schedules/status` accessible. Attempt one
+   save and verify that status is withheld, a duplicate-risk warning
+   appears, and another save is gated. Unblock the URL and choose
+   **Reload and inspect schedules**. Check the links and Service history.
+   Verify that the reload and inspection acknowledgment send no mutation.
+   Leave the draft unsent. Record the blocked requests as simulations.
+7. At a narrow layout, use the keyboard to select multiple tasks, switch
+   service modes, cancel a confirmation, and trigger a validation error.
+   Check focus, labels, and status feedback. From the second account open
+   the first account's schedules and linked service URLs directly. Verify
+   the private content stays hidden.
+
+Stop the guarded backend with Ctrl+C. Report the modes, browser version,
+date, actual observations, any skipped checks, and the exact cleanup line
+printed by the backend.
+
 ## Feature 8 Step 3 maintenance status walkthrough
 
 On November 24, 2026, the user reported that all Feature 8 browser checks
