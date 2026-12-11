@@ -42,3 +42,11 @@ Feature 8 review rechecked this path. Automatic status refresh reconciles the sa
 **Why it matters:** The uncertain-save branch keeps the previous status snapshot, and the page renders its reminders and per-limit results while prompting the owner to inspect the saved schedules. An offline probe used the real frontend request helper and session and schedule stores. It started with a Due task, simulated a PATCH that persisted a longer interval and returned HTTP 500, and observed that Due remained visible in the store snapshot. The next deliberate GET returned Upcoming. The stale reminder can show an obsolete due target while the owner is resolving the write outcome. The existing inspection and resubmission guard still works.
 **Suggested fix:** Invalidate the affected status in the uncertain-save branch and keep the prior saved values and draft for inspection. Extend the uncertain-save test to assert that affected status is absent until a successful GET.
 **Resolution:**
+
+### F-11 [P2] open - Reload leaves a removed service selected in the completion picker
+
+**File:** frontend/src/scheduleState.js:122
+**Found:** 2026-12-10 by /audit independent current (scope: current; lenses: quality, tests)
+**Why it matters:** A service can be deleted in another tab after the picker loads it. Completion correctly returns 404 and directs the owner to reload. Reload refreshes schedule status only, leaving the deleted service selected and eligible for another POST. An offline Node probe reproduced two submissions of the removed service ID across the directed reload. Keeping a second valid service in the mock list confirmed that the picker remained usable, with the deleted option still displayed. Canceling and reopening after a status reload refreshed the picker and removed the stale option. No mutation is retried automatically, and the server rejects the stale target without writing.
+**Suggested fix:** On completion target 404, mark the saved-service selection for revalidation and refresh the picker through a read-only request. Clear the selection if its ID is absent and retain the task selection and new-service draft. Add a store test covering a service removed after the picker opens.
+**Resolution:**
