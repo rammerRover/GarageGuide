@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { CompletionForm, LinkedServices } from './MaintenanceCompletion.jsx'
 import { describeMaintenanceLimit, maintenanceReminders, maintenanceTriggers, readingTimestampWarnings, statusLabels } from './maintenanceStatus.js'
 import { createScheduleStore } from './scheduleState.js'
 import { scheduleFields, schedulePairs } from './scheduleValidation.js'
@@ -41,13 +42,21 @@ function ScheduleStatus({ entry, vehicle }) {
     {triggers.length > 0 && <p>Triggered by {triggers.join(', ')}.</p>}
     <ul>
       {entry.limits.map((limit) => {
-        const { label, status, target, remaining, savedReading, issue } = describeMaintenanceLimit(limit, entry.schedule, vehicle)
+        const baseline = entry.effective_baselines?.[limit.kind]
+        const { label, status, target, remaining, savedReading, issue } = describeMaintenanceLimit(
+          limit, entry.schedule, vehicle, baseline,
+        )
         return <li key={limit.kind}>
           <h4>{label}</h4>
           <p>{status}</p>
           <dl>
             <div><dt>Due target</dt><dd>{target}</dd></div>
             <div><dt>Remaining</dt><dd>{remaining}</dd></div>
+            {baseline && <div><dt>Effective baseline</dt><dd>{baseline.value === null ? 'Unavailable' : <>
+              {baseline.value}{limit.kind === 'mileage' ? ' mi' : limit.kind === 'hours' ? ' hours' : ''}{' · '}
+              {baseline.service_record_id === null ? 'Schedule baseline'
+                : <Link to={`/vehicles/${vehicle.id}/services/${baseline.service_record_id}`}>Service on {baseline.service_date} (#{baseline.service_record_id})</Link>}
+            </>}</dd></div>}
             {savedReading && <div><dt>Last saved {label.toLowerCase()}</dt><dd>{savedReading}</dd></div>}
           </dl>
           {issue && <p className="field-hint">{issue}</p>}
@@ -106,6 +115,7 @@ function ScheduleView({ store, vehicleId }) {
   const heading = useRef(null)
   const feedback = useRef(null)
   const reviewHeading = useRef(null)
+  const completionButton = useRef(null)
   const inputs = useRef({})
   const focused = useRef(0)
   useEffect(() => {
@@ -118,18 +128,21 @@ function ScheduleView({ store, vehicleId }) {
   useEffect(() => {
     if (state.pending || state.focusVersion === focused.current) return
     focused.current = state.focusVersion
+    if (state.completion.open && Object.keys(state.completion.errors).length) return
     const first = scheduleFields.find((field) => state.errors[field])
     const target = first ? inputs.current[first] : state.review?.length ? reviewHeading.current : feedback.current
     target?.focus()
-  }, [state.pending, state.focusVersion, state.review, state.errors])
+  }, [state.pending, state.focusVersion, state.review, state.errors, state.completion])
 
   function startEdit(id) {
     if (store.beginEdit(id)) requestAnimationFrame(() => inputs.current.name?.focus())
   }
 
   const statusById = new Map(state.statusSnapshot?.schedules.map((entry) => [entry.schedule.id, entry]))
-  const pendingMessage = state.status === 'saving' ? 'Saving schedule.' :
-    state.saveConfirmation ? 'Refreshing maintenance status.' : 'Loading schedules.'
+  const pendingMessage = ({
+    saving: 'Saving schedule.', 'saving-completion': 'Saving maintenance completion.',
+    'loading-services': 'Loading saved services.',
+  })[state.status] ?? (state.saveConfirmation ? 'Refreshing maintenance status.' : 'Loading schedules.')
 
   return <section aria-labelledby="schedule-page-title">
     <div className="intro">
@@ -147,11 +160,19 @@ function ScheduleView({ store, vehicleId }) {
         <ul className="vehicle-list schedule-list">{state.schedules.map((schedule) =>
           <li key={schedule.id} className="vehicle-card">
             <h3 id={`schedule-heading-${schedule.id}`} tabIndex={-1}>{schedule.name}</h3>
-            {statusById.has(schedule.id) && <ScheduleStatus entry={statusById.get(schedule.id)} vehicle={state.vehicle} />}
+            {statusById.has(schedule.id) && <>
+              <ScheduleStatus entry={statusById.get(schedule.id)} vehicle={state.vehicle} />
+              <LinkedServices entry={statusById.get(schedule.id)} state={state} store={store} />
+            </>}
             <ScheduleValues schedule={schedule} />
             <button type="button" disabled={state.pending || state.uncertain}
               aria-label={`Edit ${schedule.name}, task ${schedule.id}`} onClick={() => startEdit(schedule.id)}>Edit</button>
           </li>)}</ul>}
+      {state.completion.open ? <CompletionForm state={state} store={store} opener={completionButton} />
+        : state.schedules.length > 0 && <div className="profile-actions">
+          <button type="button" ref={completionButton} disabled={state.pending || state.uncertain || !state.statusSnapshot}
+            onClick={() => { void store.beginCompletion() }}>Complete maintenance</button>
+        </div>}
       <form noValidate className="registration schedule-form" aria-labelledby="schedule-editor-title"
         onSubmit={(event) => { event.preventDefault(); void store.submit() }}>
         <h2 id="schedule-editor-title">{state.saved ? `Edit ${state.saved.name}` : 'Add a schedule'}</h2>
@@ -199,10 +220,11 @@ function ScheduleView({ store, vehicleId }) {
     {!state.pending && !['idle', 'invalid-address'].includes(state.status) &&
       <div className="profile-actions">
         <button type="button" onClick={() => { void store.reload() }}>
-          {state.refreshFailed ? 'Retry status refresh' : state.vehicle ? 'Reload saved schedules' : 'Try again'}
+          {state.refreshFailed ? 'Retry status refresh' : state.uncertainCompletion ? 'Reload and inspect schedules'
+            : state.vehicle ? 'Reload saved schedules' : 'Try again'}
         </button>
         {state.uncertain && state.inspected && <button type="button" onClick={() => store.acknowledgeInspection()}>
-          I reviewed the saved schedules
+          {state.uncertainCompletion ? 'I inspected the linked services' : 'I reviewed the saved schedules'}
         </button>}
       </div>}
   </section>

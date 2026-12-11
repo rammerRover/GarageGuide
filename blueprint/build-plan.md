@@ -39,7 +39,7 @@ Plan must not be introduced during these feature loops.
   upcoming, due, and overdue work from dates and available readings, use the
   first reached limit for combined schedules, and clearly identify missing or
   stale information.
-- [ ] 9. **Complete scheduled maintenance.** Record completed work or link an
+- [x] 9. **Complete scheduled maintenance.** Record completed work or link an
   existing service record to one or more schedules, prevent duplicate links or
   partial saves, and calculate the next due occurrence without duplicating
   expenses.

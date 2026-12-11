@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { matchRoutes } from 'react-router-dom'
-import { createMaintenanceSchedule, getMaintenanceStatus, listMaintenanceSchedules, updateMaintenanceSchedule } from '../src/api.js'
+import {
+  completeMaintenance, createMaintenanceSchedule, getMaintenanceStatus, listMaintenanceSchedules,
+  unlinkMaintenance, updateMaintenanceSchedule,
+} from '../src/api.js'
 import { describeMaintenanceLimit, maintenanceReminders, maintenanceTriggers } from '../src/maintenanceStatus.js'
 import { createScheduleStore } from '../src/scheduleState.js'
 import { duplicateScheduleMessage, prepareScheduleInput, scheduleDraft, scheduleFields } from '../src/scheduleValidation.js'
@@ -19,6 +22,10 @@ const record = {
 const publicVehicle = {
   id: 7, year: 2020, make: 'Synthetic', model: 'Test', engine: null, vehicle_type: 'Car',
   mileage: '0.0', operating_hours: null, readings_updated_at: null, created_at: stamp(-60),
+}
+const publicService = {
+  id: 41, vehicle_id: 7, service_date: '2020-01-02', service_type: 'maintenance',
+  description: 'Replaced oil', mileage: '0.0', operating_hours: null, cost: '10.50', notes: null, created_at: stamp(-60),
 }
 const statusEntry = (schedule, status = 'upcoming', limits = []) => ({ schedule, status, limits })
 const statusSnapshot = (schedules, vehicle = publicVehicle) => ({
@@ -124,6 +131,96 @@ test('status API accepts one scoped read-only snapshot with exact due and remain
   assert.deepEqual(options.headers, { Accept: 'application/json' })
 })
 
+test('completion API sends one scoped request for multiple schedules and confirmed unlink', async (t) => {
+  const completions = [
+    { id: 61, schedule_id: 12, service_record_id: 41 }, { id: 62, schedule_id: 13, service_record_id: 41 },
+  ]
+  const bodies = [response({ service: publicService, completions }, 201), response({ id: 61, deleted: true })]
+  const fetch = t.mock.method(globalThis, 'fetch', async () => bodies.shift())
+  assert.equal((await completeMaintenance('7', { schedule_ids: [13, 12], service_record_id: 41 })).kind, 'success')
+  assert.equal((await unlinkMaintenance('7', '61', false)).kind, 'invalid')
+  assert.equal((await unlinkMaintenance('7', '061', true)).kind, 'invalid')
+  assert.equal((await unlinkMaintenance('7', '61', true)).kind, 'success')
+  assert.equal(fetch.mock.callCount(), 2)
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, options] }) => [url, options.method, JSON.parse(options.body)]), [
+    ['/api/vehicles/7/maintenance-completions', 'POST', { schedule_ids: [13, 12], service_record_id: 41 }],
+    ['/api/vehicles/7/maintenance-completions/61', 'DELETE', { confirm_removal: true }],
+  ])
+  for (const { arguments: [, options] } of fetch.mock.calls) {
+    assert.equal(options.credentials, 'same-origin')
+    assert.equal(options.headers['X-GarageGuide-CSRF'], '1')
+  }
+})
+
+test('new completion reuses service validation and preserves exact zero and null', async (t) => {
+  const service = { ...publicService, cost: '0.00' }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => response({
+    service, completions: [{ id: 61, schedule_id: 12, service_record_id: 41 }],
+  }, 201))
+  const values = {
+    service_date: service.service_date, service_type: service.service_type, description: ' Replaced oil ',
+    mileage: '0', operating_hours: '', cost: '0', notes: '',
+  }
+  assert.equal((await completeMaintenance('7', { schedule_ids: [12, 12], service: values })).kind, 'invalid')
+  const invalid = await completeMaintenance('7', { schedule_ids: [12], service: { ...values, description: '' } })
+  assert.equal(invalid.kind, 'invalid')
+  assert.ok(invalid.errors.description)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal((await completeMaintenance('7', { schedule_ids: [12], service: values })).kind, 'success')
+  const details = JSON.parse(fetch.mock.calls[0].arguments[1].body)
+  assert.deepEqual(details, { schedule_ids: [12], service: {
+    ...values, description: service.description, mileage: '0.0', operating_hours: null, cost: '0.00', notes: null,
+  } })
+})
+
+test('completion API distinguishes definitive rejection from an uncertain write without retrying', async (t) => {
+  const bodies = [
+    response({ detail: 'A selected schedule is already linked to this service.' }, 409),
+    response({ detail: [{ loc: ['body', 'service', 'service_date'], msg: 'untrusted', type: 'value_error' }] }, 422),
+    response({ service: publicService, completions: [{ id: 61, schedule_id: 13, service_record_id: 41 }] }, 201),
+    response({ detail: 'Maintenance completion target not found.' }, 404),
+    response({ id: 62, deleted: true }),
+  ]
+  const fetch = t.mock.method(globalThis, 'fetch', async () => bodies.shift())
+  const request = () => completeMaintenance('7', { schedule_ids: [12], service_record_id: 41 })
+  assert.equal((await request()).kind, 'conflict')
+  const invalid = await request()
+  assert.equal(invalid.kind, 'invalid')
+  assert.ok(invalid.errors.service_date && !invalid.errors.service_date.includes('untrusted'))
+  const uncertain = await request()
+  assert.equal(uncertain.kind, 'uncertain')
+  assert.match(uncertain.message, /duplicate even if it is absent/)
+  assert.equal((await unlinkMaintenance('7', '61', true)).kind, 'not-found')
+  assert.equal((await unlinkMaintenance('7', '61', true)).kind, 'uncertain')
+  fetch.mock.mockImplementation(async () => { throw new TypeError('Network failure') })
+  assert.equal((await request()).kind, 'uncertain')
+  assert.equal(fetch.mock.callCount(), 6)
+})
+
+test('status API accepts validated completion metadata and uses the effective calendar overflow date', async (t) => {
+  const task = { ...record, interval_days: 2147483647 }
+  const limit = { kind: 'days', status: 'upcoming', due_value: null, remaining: 2147483647, issue: null }
+  const date = '2026-11-18'
+  const entry = {
+    ...statusEntry(task, 'upcoming', [limit]),
+    effective_baselines: { days: { value: date, service_record_id: 41, service_date: date } },
+    linked_services: [{ id: 61, service_record_id: 41, service_date: date }],
+  }
+  const snapshot = statusSnapshot([entry])
+  const fetch = t.mock.method(globalThis, 'fetch', async () => response(snapshot))
+  assert.deepEqual(await getMaintenanceStatus('7'), { kind: 'success', snapshot, deadline: stamp(31) })
+  assert.equal(describeMaintenanceLimit(limit, task, publicVehicle, entry.effective_baselines.days).target,
+    '2026-11-18 + 2147483647 days')
+  for (const malformed of [
+    { ...entry, linked_services: [] },
+    { ...entry, linked_services: [{ ...entry.linked_services[0], cost: '10.00' }] },
+    { ...entry, effective_baselines: { days: { ...entry.effective_baselines.days, value: 'invalid' } } },
+  ]) {
+    fetch.mock.mockImplementation(async () => response(statusSnapshot([malformed])))
+    assert.equal((await getMaintenanceStatus('7')).kind, 'unexpected')
+  }
+})
+
 test('status API rejects malformed or mismatched snapshots', async (t) => {
   const day = { kind: 'days', status: 'due', due_value: '2026-11-18', remaining: 0, issue: null }
   const entry = statusEntry(record, 'due', [day])
@@ -217,6 +314,9 @@ async function fixture(overrides = {}, clock = () => now) {
     },
     createMaintenanceSchedule: (...args) => save(() => (overrides.createMaintenanceSchedule ?? defaultCreate)(...args)),
     updateMaintenanceSchedule: (...args) => save(() => (overrides.updateMaintenanceSchedule ?? defaultUpdate)(...args)),
+    listServices: overrides.listServices,
+    completeMaintenance: overrides.completeMaintenance,
+    unlinkMaintenance: overrides.unlinkMaintenance,
   }, clock)
   return { store, session, vehicle, bodies, calls }
 }
@@ -226,6 +326,178 @@ function fill(store, name = 'Oil change') {
   store.change('interval_days', '30')
   store.change('baseline_date', '2020-01-01')
 }
+
+test('completion picker can cancel without writing, then link a saved service to two tasks', async () => {
+  const calls = []
+  const second = { ...record, id: 13 }
+  const { store } = await fixture({
+    getMaintenanceStatus: async () => { calls.push('status GET'); return statusSuccess([record, second]) },
+    listServices: async () => { calls.push('services GET'); return { kind: 'success', services: [publicService], deadline: stamp(31) } },
+    completeMaintenance: async (vehicle, details) => { calls.push([vehicle, details]); return { kind: 'success', deadline: stamp(32) } },
+  })
+  await store.load('7')
+  await store.beginCompletion()
+  assert.equal(store.chooseCompletionService('99'), false)
+  assert.equal(store.cancelCompletion(), true)
+  assert.deepEqual(calls, ['status GET', 'services GET'])
+  await store.beginCompletion()
+  store.selectCompletionSchedule(12, true)
+  store.selectCompletionSchedule(13, true)
+  store.chooseCompletionService('41')
+  await store.submitCompletion()
+  assert.deepEqual(calls, [
+    'status GET', 'services GET', 'services GET', ['7', { schedule_ids: [12, 13], service_record_id: 41 }], 'status GET',
+  ])
+  assert.equal(store.getSnapshot().saveConfirmation, 'Maintenance completion saved.')
+  assert.equal(store.getSnapshot().completion.open, false)
+  store.dispose()
+})
+
+test('new-service completion preserves confirmation after failed refresh and retries only GET', async () => {
+  const write = deferred()
+  let reads = 0, writes = 0
+  const { store } = await fixture({
+    getMaintenanceStatus: async () => ++reads === 2 ? { kind: 'unavailable' } : statusSuccess([record]),
+    listServices: async () => ({ kind: 'success', services: [], deadline: stamp(31) }),
+    completeMaintenance: async (_, payload) => {
+      writes++
+      assert.equal(payload.service.description, 'Oil changed')
+      return write.promise
+    },
+  })
+  await store.load('7')
+  await store.beginCompletion()
+  assert.deepEqual(store.getSnapshot().completion.services, [])
+  store.chooseCompletionSource('new')
+  store.selectCompletionSchedule(record.id, true)
+  store.editService('description', 'Oil changed')
+  const pending = store.submitCompletion()
+  assert.equal(store.submitCompletion(), undefined)
+  write.resolve({ kind: 'success', deadline: stamp(32) })
+  await pending
+  assert.equal(store.getSnapshot().saveConfirmation, 'Maintenance completion saved.')
+  assert.equal(store.getSnapshot().refreshFailed, true)
+  assert.equal(store.getSnapshot().statusSnapshot, null)
+  assert.equal(store.beginCompletion(), undefined)
+  await store.reload()
+  assert.equal(store.getSnapshot().saveConfirmation, 'Maintenance completion saved.')
+  assert.equal(store.getSnapshot().refreshFailed, false)
+  assert.deepEqual([writes, reads], [1, 3])
+  await store.reload()
+  assert.equal(store.getSnapshot().saveConfirmation, '')
+  assert.equal(writes, 1)
+  store.dispose()
+})
+
+test('known completion conflict and validation preserve the draft without refreshing', async () => {
+  let writes = 0
+  const { store, calls } = await fixture({
+    listServices: async () => ({ kind: 'success', services: [publicService], deadline: stamp(31) }),
+    completeMaintenance: async () => ++writes === 1
+      ? { kind: 'invalid', errors: { schedule_ids: 'Choose one or more distinct schedules.' } }
+      : { kind: 'conflict', message: 'A selected schedule is already linked to this service.' },
+  })
+  await store.load('7')
+  await store.beginCompletion()
+  store.chooseCompletionService('41')
+  await store.submitCompletion()
+  assert.ok(store.getSnapshot().completion.errors.schedule_ids)
+  store.selectCompletionSchedule(record.id, true)
+  assert.deepEqual(store.getSnapshot().completion.errors, {})
+  await store.submitCompletion()
+  assert.equal(store.getSnapshot().status, 'conflict')
+  assert.deepEqual(store.getSnapshot().completion.scheduleIds, [record.id])
+  assert.equal(store.getSnapshot().completion.serviceId, '41')
+  assert.equal(store.getSnapshot().uncertain, false)
+  assert.equal(calls.reads, 1)
+  store.dispose()
+})
+
+test('uncertain creation withholds status and requires successful GET and deliberate inspection', async () => {
+  let reads = 0, writes = 0
+  const { store } = await fixture({
+    getMaintenanceStatus: async () => ++reads === 2 ? { kind: 'unavailable' } : statusSuccess([record]),
+    listServices: async () => ({ kind: 'success', services: [], deadline: stamp(31) }),
+    completeMaintenance: async () => { writes++; return { kind: 'uncertain' } },
+  })
+  await store.load('7')
+  await store.beginCompletion()
+  store.chooseCompletionSource('new')
+  store.selectCompletionSchedule(record.id, true)
+  store.editService('description', 'Inspect this work')
+  await store.submitCompletion()
+  assert.equal(store.getSnapshot().statusSnapshot, null)
+  assert.equal(store.getSnapshot().saveConfirmation, '')
+  assert.equal(store.getSnapshot().completion.draft.description, 'Inspect this work')
+  assert.match(store.getSnapshot().message, /duplicate even if it is absent/)
+  await store.reload()
+  assert.equal(store.acknowledgeInspection(), false)
+  await store.reload()
+  assert.match(store.getSnapshot().message, /check Service history/)
+  assert.equal(store.submitCompletion(), undefined)
+  assert.equal(store.acknowledgeInspection(), true)
+  assert.equal(writes, 1)
+  store.dispose()
+})
+
+for (const outcome of ['success', 'not-found', 'uncertain']) {
+  test(`only confirmed unlink sends a DELETE and ${outcome} preserves accurate feedback`, async () => {
+    const writes = []
+    const link = { id: 61, service_record_id: 41, service_date: publicService.service_date }
+    const { store, calls } = await fixture({
+      getMaintenanceStatus: async () => ({ kind: 'success', deadline: stamp(33), snapshot: statusSnapshot([
+        { ...statusEntry(record), linked_services: writes.length ? [] : [link] },
+      ]) }),
+      unlinkMaintenance: async (vehicle, id, confirm) => {
+        writes.push([vehicle, id, confirm])
+        return { kind: outcome, deadline: stamp(32) }
+      },
+    })
+    await store.load('7')
+    assert.equal(store.confirmUnlink(), undefined)
+    assert.equal(store.beginUnlink(62), false)
+    assert.equal(store.beginUnlink(61), true)
+    assert.equal(store.cancelUnlink(), true)
+    assert.equal(store.confirmUnlink(), undefined)
+    store.beginUnlink(61)
+    await store.confirmUnlink()
+    assert.deepEqual(writes, [['7', '61', true]])
+    assert.equal(calls.reads, outcome === 'success' ? 2 : 1)
+    assert.equal(store.getSnapshot().saveConfirmation, outcome === 'success' ? 'Service unlinked.' : '')
+    if (outcome === 'uncertain') {
+      assert.match(store.getSnapshot().message, /unlink may have completed/)
+      assert.equal(store.getSnapshot().statusSnapshot, null)
+      await store.reload()
+      assert.equal(store.confirmUnlink(), undefined)
+      assert.equal(store.acknowledgeInspection(), true)
+    }
+    assert.equal(writes.length, 1)
+    store.dispose()
+  })
+}
+
+test('a late completion cannot restore status or its confirmation after navigation', async () => {
+  const response = deferred()
+  const { store, session, calls } = await fixture({
+    listServices: async () => ({ kind: 'success', services: [publicService], deadline: stamp(31) }),
+    completeMaintenance: () => response.promise,
+  })
+  await store.load('7')
+  await store.beginCompletion()
+  store.chooseCompletionService('41')
+  store.selectCompletionSchedule(record.id, true)
+  const writing = store.submitCompletion()
+  await session.enter('other-vehicle', '/vehicles/8')
+  const deadline = session.getSnapshot().expires_at
+  response.resolve({ kind: 'success', deadline: stamp(90) })
+  assert.equal((await writing).kind, 'cancelled')
+  assert.equal(store.getSnapshot().saveConfirmation, '')
+  assert.equal(store.getSnapshot().completion.open, false)
+  assert.equal(store.getSnapshot().statusSnapshot, null)
+  assert.equal(session.getSnapshot().expires_at, deadline)
+  assert.equal(calls.reads, 1)
+  store.dispose()
+})
 
 test('current zero is only copied on request, unknown stays blank, and saving leaves vehicle readings intact', async () => {
   const { store, bodies, vehicle } = await fixture()

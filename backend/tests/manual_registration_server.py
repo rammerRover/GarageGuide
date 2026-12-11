@@ -15,7 +15,10 @@ if __name__ == "__main__":
 import pytest
 import uvicorn
 
-from app import database, maintenance_schedule_queries, service_part_queries, service_queries, session_queries, user_queries, vehicle_queries
+from app import (
+    database, maintenance_completion_queries, maintenance_schedule_queries, service_part_queries,
+    service_queries, session_queries, user_queries, vehicle_queries,
+)
 from app.service_part_schemas import CatalogPartPreview
 from app.service_schemas import ServiceCreate
 from app.config import get_auth_settings, get_settings, load_auth_settings, load_settings
@@ -40,6 +43,7 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
     original_get_vehicle = vehicle_queries.get_vehicle
     original_update_vehicle = vehicle_queries.update_vehicle
     original_list_schedules = maintenance_schedule_queries.list_maintenance_schedules
+    original_get_status = maintenance_schedule_queries.get_maintenance_status
     original_create_schedule = maintenance_schedule_queries.create_maintenance_schedule
     original_update_schedule = maintenance_schedule_queries.update_maintenance_schedule
     original_list_services = service_queries.list_services
@@ -47,6 +51,8 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
     original_get_service = service_queries.get_service
     original_update_service = service_queries.update_service
     original_remove_service = service_queries.remove_service
+    original_complete = maintenance_completion_queries.create_maintenance_completions
+    original_unlink = maintenance_completion_queries.remove_maintenance_completion
     original_parts = {name: getattr(service_part_queries, name) for name in (
         "list_service_parts", "lookup_catalog_part", "attach_service_part", "remove_service_part")}
     native = NativeTestDatabase(settings, original_connect)
@@ -121,6 +127,10 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
             require_owned_fixture_vehicle(actor, vehicle_id)
             return original_list_schedules(settings, actor=actor, vehicle_id=vehicle_id, prepare_response=prepare_response)
 
+        def get_reserved_status(settings, *, actor, vehicle_id, prepare_response=None):
+            require_owned_fixture_vehicle(actor, vehicle_id)
+            return original_get_status(settings, actor=actor, vehicle_id=vehicle_id, prepare_response=prepare_response)
+
         def create_reserved_schedule(settings, *, actor, vehicle_id, schedule, prepare_response=None):
             require_owned_fixture_vehicle(actor, vehicle_id)
             reservation = native.reserve_maintenance_schedule(vehicle_id, actor.user.id)
@@ -170,6 +180,36 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
             service_identity(actor, vehicle_id, service_id)
             return original_remove_service(settings, actor=actor, vehicle_id=vehicle_id, service_id=service_id, confirmation=confirmation, prepare_response=prepare_response)
 
+        def require_completion_vehicle(actor, vehicle_id):
+            try:
+                require_owned_fixture_vehicle(actor, vehicle_id)
+            except vehicle_queries.VehicleNotFoundError:
+                raise maintenance_completion_queries.CompletionNotFoundError() from None
+
+        def create_reserved_completion(settings, *, actor, vehicle_id, request, prepare_response=None):
+            require_completion_vehicle(actor, vehicle_id)
+            owner_id = actor.user.id
+            if any(not native.is_tracked_schedule(id_, vehicle_id, owner_id) for id_ in request.schedule_ids):
+                raise maintenance_completion_queries.CompletionNotFoundError()
+            if request.service is not None:
+                native.reserve_service(vehicle_id, owner_id, request.service)
+            elif not native.require_reserved_service(request.service_record_id, vehicle_id, owner_id):
+                raise maintenance_completion_queries.CompletionNotFoundError()
+
+            def prepare(result):
+                native.remember_completion_batch(result, request, vehicle_id, owner_id)
+                if prepare_response is not None:
+                    prepare_response(result)
+
+            return original_complete(settings, actor=actor, vehicle_id=vehicle_id, request=request, prepare_response=prepare)
+
+        def remove_reserved_completion(settings, *, actor, vehicle_id, completion_id, confirmation, prepare_response=None):
+            require_completion_vehicle(actor, vehicle_id)
+            if not native.is_tracked_completion(completion_id, vehicle_id, actor.user.id):
+                raise maintenance_completion_queries.CompletionNotFoundError()
+            return original_unlink(settings, actor=actor, vehicle_id=vehicle_id, completion_id=completion_id,
+                                   confirmation=confirmation, prepare_response=prepare_response)
+
         def part_parent(actor, vehicle_id, service_id):
             native.track_user(actor.user.id, actor.user.email)
             return native.require_reserved_parts(service_id, vehicle_id, actor.user.id)
@@ -218,6 +258,7 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
                 (vehicle_queries, "get_vehicle", get_reserved_vehicle),
                 (vehicle_queries, "update_vehicle", update_reserved_vehicle),
                 (maintenance_schedule_queries, "list_maintenance_schedules", list_reserved_schedules),
+                (maintenance_schedule_queries, "get_maintenance_status", get_reserved_status),
                 (maintenance_schedule_queries, "create_maintenance_schedule", create_reserved_schedule),
                 (maintenance_schedule_queries, "update_maintenance_schedule", update_reserved_schedule),
                 (service_queries, "list_services", list_reserved_services),
@@ -225,6 +266,8 @@ def prepared_test_backend(*, service_links=False, service_parts=False):
                 (service_queries, "get_service", get_reserved_service),
                 (service_queries, "update_service", update_reserved_service),
                 (service_queries, "remove_service", remove_reserved_service),
+                (maintenance_completion_queries, "create_maintenance_completions", create_reserved_completion),
+                (maintenance_completion_queries, "remove_maintenance_completion", remove_reserved_completion),
                 (service_part_queries, "list_service_parts", list_reserved_parts),
                 (service_part_queries, "lookup_catalog_part", lookup_reserved_part),
                 (service_part_queries, "attach_service_part", attach_reserved_part),
